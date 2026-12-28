@@ -34,13 +34,18 @@ on:
   pull_request:
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
+    inputs:
+      sin_mac:
+        description: "Ligero: compilar sin el Mac (APK sin sonido, instalador de IPA, cámara ni Metal; renderizado por CPU)"
+        type: boolean
+        default: false
 
 # A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
 # the one whose kept builds (the caches below) every pull request reads, and ended early it keeps
 # none, so each pull request would build the GPU library, Turnip and, on a Mac, the guest's parts
 # for itself. Pushes to main while one builds wait, the newest only: it is the next beta.
 concurrency:
-  group: apk-${{ github.ref }}
+  group: apk-${{ github.ref }}${{ inputs.sin_mac && '-sin-mac' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -83,7 +88,7 @@ jobs:
 
   ios:
     needs: ios-kept
-    if: needs.ios-kept.outputs.hit != 'true'
+    if: needs.ios-kept.outputs.hit != 'true' && !inputs.sin_mac
     # Ligero: GitHub's own Mac runners (the original project uses a Mac of its own, xcode-27).
     runs-on: macos-latest
     timeout-minutes: 30
@@ -173,12 +178,12 @@ jobs:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
       - uses: actions/download-artifact@v8
-        if: steps.kept.outputs.cache-hit != 'true'
+        if: steps.kept.outputs.cache-hit != 'true' && !inputs.sin_mac
         with:
           name: ios
           path: build/ios
       - uses: actions/cache/save@v6
-        if: steps.kept.outputs.cache-hit != 'true'
+        if: steps.kept.outputs.cache-hit != 'true' && !inputs.sin_mac
         with:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
@@ -274,6 +279,7 @@ jobs:
         run: scripts/build.sh
 
       - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
+        if: ${{ !inputs.sin_mac }}
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
@@ -341,8 +347,14 @@ jobs:
 
       - name: APK
         id: apk
+        env:
+          SIN_MAC: ${{ inputs.sin_mac }}
         run: |
           scripts/build-apk.sh | tee build/apk.log
+          if [ "$SIN_MAC" = true ]; then
+            echo "::warning::Ligero sin Mac: el APK no trae las partes que solo compila Xcode"
+            grep '^build-apk.sh: no' build/apk.log || true
+          else
           # Every part is in it: build-apk.sh only warns about a missing one.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
           unzip -p build/apk/idroid.apk assets/airplay/H264H7.videoencoder |
@@ -362,6 +374,7 @@ jobs:
             grep -q "$asset\$" build/apk-contents.txt ||
               { echo "::error::APK has no $asset"; exit 1; }
           done
+          fi
           echo "version=$(sed -n 's/^build-apk.sh: version \([^ ]*\) .*/\1/p' build/apk.log)" >> "$GITHUB_OUTPUT"
           NAME=Ligero-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=Ligero-$(git rev-parse --short HEAD)
